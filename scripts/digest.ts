@@ -9,6 +9,8 @@ import process from 'node:process';
 const GEMINI_API_URL = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent';
 const OPENAI_DEFAULT_API_BASE = 'https://api.openai.com/v1';
 const OPENAI_DEFAULT_MODEL = 'gpt-4o-mini';
+const GITHUB_MODELS_API_BASE = 'https://models.inference.ai.azure.com';
+const GITHUB_MODELS_DEFAULT_MODEL = 'gpt-4o-mini';
 const FEED_FETCH_TIMEOUT_MS = 15_000;
 const FEED_CONCURRENCY = 10;
 const GEMINI_BATCH_SIZE = 10;
@@ -363,7 +365,7 @@ async function fetchAllFeeds(feeds: typeof RSS_FEEDS): Promise<Article[]> {
 }
 
 // ============================================================================
-// AI Providers (Gemini + OpenAI-compatible fallback)
+// AI Providers (Gemini + GitHub Models + OpenAI-compatible fallback)
 // ============================================================================
 
 async function callGemini(prompt: string, apiKey: string): Promise<string> {
@@ -447,16 +449,21 @@ function inferOpenAIModel(apiBase: string): string {
 
 function createAIClient(config: {
   geminiApiKey?: string;
+  githubToken?: string;
+  githubModel?: string;
   openaiApiKey?: string;
   openaiApiBase?: string;
   openaiModel?: string;
 }): AIClient {
   const state = {
     geminiApiKey: config.geminiApiKey?.trim() || '',
+    githubToken: config.githubToken?.trim() || '',
+    githubModel: config.githubModel?.trim() || GITHUB_MODELS_DEFAULT_MODEL,
     openaiApiKey: config.openaiApiKey?.trim() || '',
     openaiApiBase: (config.openaiApiBase?.trim() || OPENAI_DEFAULT_API_BASE).replace(/\/+$/, ''),
     openaiModel: config.openaiModel?.trim() || '',
     geminiEnabled: Boolean(config.geminiApiKey?.trim()),
+    githubEnabled: Boolean(config.githubToken?.trim()),
     fallbackLogged: false,
   };
 
@@ -466,13 +473,24 @@ function createAIClient(config: {
 
   return {
     async call(prompt: string): Promise<string> {
+      // Tier 1: Gemini (free, primary)
       if (state.geminiEnabled && state.geminiApiKey) {
         try {
           return await callGemini(prompt, state.geminiApiKey);
         } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          // Try GitHub Models as first fallback
+          if (state.githubEnabled && state.githubToken) {
+            if (!state.fallbackLogged) {
+              console.warn(`[digest] Gemini failed, switching to GitHub Models (model=${state.githubModel}). Reason: ${reason}`);
+              state.fallbackLogged = true;
+            }
+            state.geminiEnabled = false;
+            return callOpenAICompatible(prompt, state.githubToken, GITHUB_MODELS_API_BASE, state.githubModel);
+          }
+          // Try OpenAI-compatible as second fallback
           if (state.openaiApiKey) {
             if (!state.fallbackLogged) {
-              const reason = error instanceof Error ? error.message : String(error);
               console.warn(`[digest] Gemini failed, switching to OpenAI-compatible fallback (${state.openaiApiBase}, model=${state.openaiModel}). Reason: ${reason}`);
               state.fallbackLogged = true;
             }
@@ -483,11 +501,30 @@ function createAIClient(config: {
         }
       }
 
+      // Tier 2: GitHub Models (free with Copilot)
+      if (state.githubEnabled && state.githubToken) {
+        try {
+          return await callOpenAICompatible(prompt, state.githubToken, GITHUB_MODELS_API_BASE, state.githubModel);
+        } catch (error) {
+          if (state.openaiApiKey) {
+            const reason = error instanceof Error ? error.message : String(error);
+            if (!state.fallbackLogged) {
+              console.warn(`[digest] GitHub Models failed, switching to OpenAI-compatible fallback (${state.openaiApiBase}, model=${state.openaiModel}). Reason: ${reason}`);
+              state.fallbackLogged = true;
+            }
+            state.githubEnabled = false;
+            return callOpenAICompatible(prompt, state.openaiApiKey, state.openaiApiBase, state.openaiModel);
+          }
+          throw error;
+        }
+      }
+
+      // Tier 3: OpenAI-compatible (fallback)
       if (state.openaiApiKey) {
         return callOpenAICompatible(prompt, state.openaiApiKey, state.openaiApiBase, state.openaiModel);
       }
 
-      throw new Error('No AI API key configured. Set GEMINI_API_KEY and/or OPENAI_API_KEY.');
+      throw new Error('No AI API key configured. Set GEMINI_API_KEY, GITHUB_TOKEN, and/or OPENAI_API_KEY.');
     },
   };
 }
@@ -1013,6 +1050,8 @@ Options:
 
 Environment:
   GEMINI_API_KEY   Optional but recommended. Get one at https://aistudio.google.com/apikey
+  GITHUB_TOKEN     Optional. GitHub PAT for GitHub Models API (free with Copilot)
+  GITHUB_MODEL     Optional. Model for GitHub Models (default: gpt-4o-mini)
   OPENAI_API_KEY   Optional fallback key for OpenAI-compatible APIs
   OPENAI_API_BASE  Optional fallback base URL (default: https://api.openai.com/v1)
   OPENAI_MODEL     Optional fallback model (default: deepseek-chat for DeepSeek base, else gpt-4o-mini)
@@ -1051,14 +1090,20 @@ async function main(): Promise<void> {
   const openaiApiBase = process.env.OPENAI_API_BASE;
   const openaiModel = process.env.OPENAI_MODEL;
 
-  if (!geminiApiKey && !openaiApiKey) {
-    console.error('[digest] Error: Missing API key. Set GEMINI_API_KEY and/or OPENAI_API_KEY.');
+  const githubToken = process.env.GITHUB_TOKEN;
+  const githubModel = process.env.GITHUB_MODEL;
+
+  if (!geminiApiKey && !githubToken && !openaiApiKey) {
+    console.error('[digest] Error: Missing API key. Set GEMINI_API_KEY, GITHUB_TOKEN, and/or OPENAI_API_KEY.');
     console.error('[digest] Gemini key: https://aistudio.google.com/apikey');
+    console.error('[digest] GitHub token: https://github.com/settings/tokens (needs models:read scope)');
     process.exit(1);
   }
 
   const aiClient = createAIClient({
     geminiApiKey,
+    githubToken,
+    githubModel,
     openaiApiKey,
     openaiApiBase,
     openaiModel,
@@ -1074,11 +1119,17 @@ async function main(): Promise<void> {
   console.log(`[digest] Top N: ${topN}`);
   console.log(`[digest] Language: ${lang}`);
   console.log(`[digest] Output: ${outputPath}`);
-  console.log(`[digest] AI provider: ${geminiApiKey ? 'Gemini (primary)' : 'OpenAI-compatible (primary)'}`);
+  const primaryProvider = geminiApiKey ? 'Gemini' : githubToken ? 'GitHub Models' : 'OpenAI-compatible';
+  console.log(`[digest] AI provider: ${primaryProvider} (primary)`);
+  if (githubToken && geminiApiKey) {
+    const resolvedGithubModel = githubModel?.trim() || GITHUB_MODELS_DEFAULT_MODEL;
+    console.log(`[digest] Fallback 1: GitHub Models (model=${resolvedGithubModel})`);
+  }
   if (openaiApiKey) {
     const resolvedBase = (openaiApiBase?.trim() || OPENAI_DEFAULT_API_BASE).replace(/\/+$/, '');
     const resolvedModel = openaiModel?.trim() || inferOpenAIModel(resolvedBase);
-    console.log(`[digest] Fallback: ${resolvedBase} (model=${resolvedModel})`);
+    const fallbackN = (geminiApiKey && githubToken) ? '2' : '1';
+    console.log(`[digest] Fallback ${fallbackN}: ${resolvedBase} (model=${resolvedModel})`);
   }
   console.log('');
   
@@ -1160,7 +1211,10 @@ async function main(): Promise<void> {
     lang,
   });
   
-  await mkdir(dirname(outputPath), { recursive: true });
+  const outDir = dirname(outputPath);
+  if (outDir && outDir !== '.') {
+    await mkdir(outDir, { recursive: true });
+  }
   await writeFile(outputPath, report);
   
   console.log('');
